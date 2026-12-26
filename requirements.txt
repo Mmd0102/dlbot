@@ -1,5 +1,5 @@
 python-telegram-bot==21.6
-yt-dlp[default]
+yt-dlp[default,curl-cffi]
 deno
 imageio-ffmpeg
 spotdl

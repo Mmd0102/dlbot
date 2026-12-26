@@ -28,6 +28,43 @@ UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
 BOT_ID = TOKEN.split(":")[0]  # شناسهٔ فایل‌ها مخصوص همین ربات است
 
 
+# حذف خودکار محتوای بزرگسال
+ADULT_DELETE_AFTER = 30  # ثانیه
+ADULT_NOTICE = "⚠️ این محتوا ۳۰ ثانیه دیگر حذف می‌شود."
+ADULT_DOMAINS = (
+    "pornhub.com", "pornhub.org", "pornhubpremium.com", "xvideos.com", "xvideos2.com",
+    "xnxx.com", "xhamster.com", "xhamster.desi", "xhamsterlive.com", "redtube.com",
+    "youporn.com", "tube8.com", "spankbang.com", "eporner.com", "beeg.com", "youjizz.com",
+    "tnaflix.com", "drtuber.com", "txxx.com", "hqporner.com", "porntrex.com", "motherless.com",
+    "redgifs.com", "chaturbate.com", "stripchat.com",
+)
+
+
+def is_adult(ctx, url: str) -> bool:
+    """سایت بزرگسال (از روی دامنه) یا محتوایی که yt-dlp آن را ۱۸+ اعلام کرده."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    if any(host == d or host.endswith("." + d) for d in ADULT_DOMAINS):
+        return True
+    return url in ctx.bot_data.get("adult", set())
+
+
+async def _delete_later(messages):
+    await asyncio.sleep(ADULT_DELETE_AFTER)
+    for m in messages:
+        for _ in range(3):  # اگر خطای شبکه بود دوباره تلاش می‌شود
+            try:
+                await m.delete()
+                break
+            except Exception:
+                traceback.print_exc()
+                await asyncio.sleep(5)
+
+
+def schedule_delete(ctx, messages):
+    if messages:
+        ctx.application.create_task(_delete_later(list(messages)))
+
+
 def add_cookies(opts: dict):
     """کوکی یوتیوب (اختیاری): از متغیر YT_COOKIES یا فایل Secret.
     فایل کوکی در یک پوشهٔ جدا ساخته می‌شود (نه کنار فایل‌های دانلودی)،
@@ -100,7 +137,8 @@ def probe(url: str):
     heights = sorted({f["height"] for f in formats
                       if f.get("height") and f.get("vcodec") != "none"})
     return {"quals": sorted(best.items()), "direct": direct,
-            "heights": heights, "duration": duration}
+            "heights": heights, "duration": duration,
+            "age_limit": info.get("age_limit") or 0}
 
 
 def download(url: str, audio: bool, height: int = None):
@@ -124,7 +162,7 @@ def download(url: str, audio: bool, height: int = None):
         "socket_timeout": 30,
         "retries": 3,
         "max_filesize": MAX_DOWNLOAD,  # فایل‌های خیلی بزرگ‌تر رد می‌شوند
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 1,  # مصرف حافظهٔ کمتر
     }
     deadline = time.time() + DOWNLOAD_TIMEOUT
 
@@ -551,15 +589,21 @@ async def send_cached(q, ctx, key, url: str) -> bool:
             cache[key] = items
     if not items:
         return False
+    adult = is_adult(ctx, url)
+    sent = []
     try:
         for i, (fid, kind) in enumerate(items, 1):
             cap = f"بخش {i} از {len(items)}" if len(items) > 1 else None
+            if adult:
+                cap = f"{cap}\n{ADULT_NOTICE}" if cap else ADULT_NOTICE
             if kind == "audio":
-                await q.message.reply_audio(fid, caption=cap)
+                sent.append(await q.message.reply_audio(fid, caption=cap))
             else:
-                await q.message.reply_video(
+                sent.append(await q.message.reply_video(
                     fid, supports_streaming=True, caption=cap,
-                    reply_markup=music_kb(ctx, url) if i == len(items) else None)
+                    reply_markup=music_kb(ctx, url) if i == len(items) else None))
+        if adult:
+            schedule_delete(ctx, sent)
         await q.delete_message()
         return True
     except Exception:
@@ -573,6 +617,8 @@ async def deliver_video(q, ctx, url: str, height: int = None):
     key = ckey(url, height or 0)
     if await send_cached(q, ctx, key, url):
         return
+    adult = is_adult(ctx, url)
+    sent = []
     tmp = None
     try:
         async with get_sem():
@@ -582,6 +628,8 @@ async def deliver_video(q, ctx, url: str, height: int = None):
         for i, p in enumerate(parts, 1):
             is_audio = p.lower().endswith(AUDIO_EXTS)
             cap = f"بخش {i} از {len(parts)}" if len(parts) > 1 else None
+            if adult:
+                cap = f"{cap}\n{ADULT_NOTICE}" if cap else ADULT_NOTICE
             with open(p, "rb") as f:
                 if is_audio:  # سایت‌های موسیقی (مثل ساندکلاود)
                     msg = await q.message.reply_audio(f, caption=cap)
@@ -589,14 +637,17 @@ async def deliver_video(q, ctx, url: str, height: int = None):
                     msg = await q.message.reply_video(
                         f, supports_streaming=True, caption=cap,
                         reply_markup=music_kb(ctx, url) if i == len(parts) else None)
+            sent.append(msg)
             refs.append(file_ref(msg))
-        if all(refs):
+        if all(refs) and not adult:
             await remember(ctx, key, refs)
         await q.delete_message()
     except Exception:
         traceback.print_exc()  # خطا در Logs رندر ثبت می‌شود
         await q.edit_message_text("❌ دانلود نشد (زمان تمام شد یا حجم زیاد بود). یه کیفیت پایین‌تر یا لینک دیگه امتحان کن.")
     finally:
+        if adult:  # حتی اگر وسط ارسال خطا داد، بخش‌های ارسال‌شده حذف شوند
+            schedule_delete(ctx, sent)
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -615,9 +666,12 @@ async def deliver_audio(q, ctx, url: str):
             await q.edit_message_text("❌ حجم فایل بیشتر از ۵۰ مگابایته و تلگرام اجازه ارسال نمیده.")
             return
         with open(path, "rb") as f:
-            msg = await q.message.reply_audio(f)
+            msg = await q.message.reply_audio(
+                f, caption=ADULT_NOTICE if is_adult(ctx, url) else None)
+        if is_adult(ctx, url):
+            schedule_delete(ctx, [msg])
         ref = file_ref(msg)
-        if ref:
+        if ref and not is_adult(ctx, url):
             await remember(ctx, key, [ref])
         await q.delete_message()
     except Exception:
@@ -642,13 +696,20 @@ async def process(q, ctx, url: str, audio: bool):
     except Exception:
         traceback.print_exc()  # دلیل خطا در Logs رندر ثبت می‌شود
         info = {"quals": [], "direct": None, "heights": [], "duration": 0}
+    if info.get("age_limit", 0) >= 18:
+        adults = ctx.bot_data.setdefault("adult", set())
+        adults.add(url)
+    adult = is_adult(ctx, url)
     # راه سریع: لینک مستقیم کوچک را به تلگرام می‌دهیم تا خودش فایل را بگیرد
     if info["direct"]:
         try:
             msg = await q.message.reply_video(
-                info["direct"], supports_streaming=True, reply_markup=music_kb(ctx, url))
+                info["direct"], supports_streaming=True, reply_markup=music_kb(ctx, url),
+                caption=ADULT_NOTICE if adult else None)
+            if adult:
+                schedule_delete(ctx, [msg])
             ref = file_ref(msg)
-            if ref:
+            if ref and not adult:
                 await remember(ctx, key, [ref])
             await q.delete_message()
             return
@@ -748,8 +809,9 @@ if __name__ == "__main__":
     app = Application.builder().token(TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(
-        filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE, on_media))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_link))
+        filters.UpdateType.MESSAGE
+        & (filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE), on_media))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, on_link))
     app.add_handler(CallbackQueryHandler(on_music, pattern=r"^m:"))
     app.add_handler(CallbackQueryHandler(on_quality, pattern=r"^q:"))
     app.add_handler(CallbackQueryHandler(on_choice, pattern=r"^(v|a|check)$"))
