@@ -86,11 +86,27 @@ def is_tiktok(url: str) -> bool:
 
 
 def tikwm_download(url: str, folder: str):
-    """ویدیوی تیک‌تاک را از سرویس غیررسمی tikwm می‌گیرد (تکه‌تکه، بدون پر کردن حافظه)."""
-    headers = {"User-Agent": "Mozilla/5.0"}
-    api = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url})
-    with urllib.request.urlopen(urllib.request.Request(api, headers=headers), timeout=30) as r:
-        result = json.loads(r.read().decode())
+    """ویدیوی تیک‌تاک را از سرویس غیررسمی tikwm می‌گیرد؛ اول مستقیم، بعد با پروکسی."""
+    last = None
+    for proxy in [None] + ([GEO_PROXY] if GEO_PROXY else []):
+        try:
+            return _tikwm_try(url, folder, proxy)
+        except Exception as e:
+            last = e
+            print(f"GEO: tikwm {'proxy' if proxy else 'direct'}: {e}", flush=True)
+    raise last
+
+
+def _tikwm_try(url: str, folder: str, proxy):
+    # curl_cffi درخواست را شبیه مرورگر کروم می‌فرستد
+    from curl_cffi import requests as browser
+    opts = {"impersonate": "chrome", "timeout": 30}
+    if proxy:
+        opts["proxies"] = {"http": proxy, "https": proxy}
+    r = browser.post("https://www.tikwm.com/api/", data={"url": url}, **opts)
+    if r.status_code != 200:
+        raise RuntimeError(f"api HTTP {r.status_code}")
+    result = r.json()
     link = (result.get("data") or {}).get("play")
     if result.get("code") != 0 or not link:
         raise RuntimeError(result.get("msg") or "no video")
@@ -99,12 +115,18 @@ def tikwm_download(url: str, folder: str):
         raise RuntimeError("bad link")
     size, deadline = 0, time.time() + DOWNLOAD_TIMEOUT
     part = os.path.join(folder, "tiktok.part")
-    with urllib.request.urlopen(urllib.request.Request(link, headers=headers), timeout=30) as r, open(part, "wb") as f:
-        while chunk := r.read(256 * 1024):
-            size += len(chunk)
-            if size > MAX_DOWNLOAD or time.time() > deadline:
-                raise RuntimeError("too big or too slow")
-            f.write(chunk)
+    r = browser.get(link, stream=True, **opts)
+    try:
+        if r.status_code != 200:
+            raise RuntimeError(f"video HTTP {r.status_code}")
+        with open(part, "wb") as f:
+            for chunk in r.iter_content():
+                size += len(chunk)
+                if size > MAX_DOWNLOAD or time.time() > deadline:
+                    raise RuntimeError("too big or too slow")
+                f.write(chunk)
+    finally:
+        r.close()
     if not size:
         raise RuntimeError("empty file")
     os.replace(part, os.path.join(folder, "tiktok.mp4"))
