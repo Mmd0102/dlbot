@@ -80,6 +80,36 @@ def is_geo_error(error: Exception) -> bool:
     return any(mark in text for mark in GEO_MARKS)
 
 
+def is_tiktok(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
+
+
+def tikwm_download(url: str, folder: str):
+    """ویدیوی تیک‌تاک را از سرویس غیررسمی tikwm می‌گیرد (تکه‌تکه، بدون پر کردن حافظه)."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    api = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url})
+    with urllib.request.urlopen(urllib.request.Request(api, headers=headers), timeout=30) as r:
+        result = json.loads(r.read().decode())
+    link = (result.get("data") or {}).get("play")
+    if result.get("code") != 0 or not link:
+        raise RuntimeError(result.get("msg") or "no video")
+    link = urllib.parse.urljoin("https://www.tikwm.com/", link)
+    if not link.startswith("https://"):
+        raise RuntimeError("bad link")
+    size, deadline = 0, time.time() + DOWNLOAD_TIMEOUT
+    part = os.path.join(folder, "tiktok.part")
+    with urllib.request.urlopen(urllib.request.Request(link, headers=headers), timeout=30) as r, open(part, "wb") as f:
+        while chunk := r.read(256 * 1024):
+            size += len(chunk)
+            if size > MAX_DOWNLOAD or time.time() > deadline:
+                raise RuntimeError("too big or too slow")
+            f.write(chunk)
+    if not size:
+        raise RuntimeError("empty file")
+    os.replace(part, os.path.join(folder, "tiktok.mp4"))
+
+
 def add_cookies(opts: dict):
     """کوکی یوتیوب (اختیاری): از متغیر YT_COOKIES یا فایل Secret.
     فایل کوکی در یک پوشهٔ جدا ساخته می‌شود (نه کنار فایل‌های دانلودی)،
@@ -206,11 +236,25 @@ def download(url: str, audio: bool, height: int = None):
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
         except Exception as e:
-            if not (GEO_PROXY and is_geo_error(e)):
+            if not is_geo_error(e):
                 raise
-            opts["proxy"] = GEO_PROXY  # یک تلاش دیگر از مسیر پروکسی
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+            done = False
+            if GEO_PROXY:  # تلاش دوم از مسیر پروکسی
+                try:
+                    with yt_dlp.YoutubeDL({**opts, "proxy": GEO_PROXY}) as ydl:
+                        ydl.download([url])
+                    done = True
+                except Exception as proxy_error:
+                    print("GEO: proxy failed:", proxy_error, flush=True)
+            if not done and is_tiktok(url):  # تلاش سوم: سرویس جایگزین
+                try:
+                    tikwm_download(url, tmp)
+                    done = True
+                    print("GEO: downloaded with tikwm", flush=True)
+                except Exception as fallback_error:
+                    print("GEO: tikwm failed:", fallback_error, flush=True)
+            if not done:
+                raise
     finally:
         if ck:
             shutil.rmtree(ck, ignore_errors=True)
