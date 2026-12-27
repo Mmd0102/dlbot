@@ -16,6 +16,7 @@ URL_RE = re.compile(r"https?://\S+")
 CHANNEL = os.environ.get("CHANNEL", "").strip()
 # پیام سنجاق‌شده برای کاربران (اگر خالی باشد، سنجاق نمی‌شود)
 NOTICE = os.environ.get("NOTICE", "").strip()
+MUSIC_CHANNEL = os.environ.get("MUSIC_CHANNEL", "").strip()  # کانال آهنگ خودتان
 DOWNLOAD_TIMEOUT = 600  # ثانیه؛ بعد از این دانلود قطع می‌شود تا ربات گیر نکند
 MAX_DOWNLOAD = 300 * 1024 * 1024  # بزرگ‌ترین حجمی که روی هاست رایگان دانلود می‌کنیم
 # حداقل فاصلهٔ دو لینک پشت‌سرهم از یک کاربر (ثانیه). با متغیر LINK_COOLDOWN قابل تغییر است
@@ -30,7 +31,7 @@ BOT_ID = TOKEN.split(":")[0]  # شناسهٔ فایل‌ها مخصوص همین
 
 # حذف خودکار محتوای بزرگسال
 ADULT_DELETE_AFTER = 30  # ثانیه
-ADULT_NOTICE = "⚠️ این محتوا ۳۰ ثانیه دیگر حذف می‌شود."
+ADULT_NOTICE = "⚠️ این محتوا ۳۰ ثانیه دیگر حذف می‌شود.\n📌 اگر می‌خواهید نگهش دارید، همین حالا آن را به «پیام‌های ذخیره‌شده» (Saved Messages) فوروارد کنید."
 ADULT_DOMAINS = (
     "pornhub.com", "pornhub.org", "pornhubpremium.com", "xvideos.com", "xvideos2.com",
     "xnxx.com", "xhamster.com", "xhamster.desi", "xhamsterlive.com", "redtube.com",
@@ -63,6 +64,20 @@ async def _delete_later(messages):
 def schedule_delete(ctx, messages):
     if messages:
         ctx.application.create_task(_delete_later(list(messages)))
+
+
+# محدودیت منطقه‌ای
+GEO_PROXY = os.environ.get("GEO_PROXY", "").strip()  # اختیاری: پروکسی در کشور دیگر
+GEO_TEXT = ("🌍 این ویدیو به‌دلیل محدودیت منطقه‌ای در کشور سرور ربات در دسترس نیست.\n"
+            "مشکل از لینک یا گوشی شما نیست؛ لطفاً یک ویدیوی دیگر امتحان کنید.")
+GEO_MARKS = ("status code 10231", "geo restrict", "geo-restrict", "not available in your country",
+             "not available in your region", "not available from your location",
+             "not made this video available in your country")
+
+
+def is_geo_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(mark in text for mark in GEO_MARKS)
 
 
 def add_cookies(opts: dict):
@@ -187,8 +202,15 @@ def download(url: str, audio: bool, height: int = None):
         opts["format"] = ("b[height<=480][filesize<45M]/b[height<=360]/"
                           "bv*[height<=360]+ba/b[height<=480]/b")
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception as e:
+            if not (GEO_PROXY and is_geo_error(e)):
+                raise
+            opts["proxy"] = GEO_PROXY  # یک تلاش دیگر از مسیر پروکسی
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
     finally:
         if ck:
             shutil.rmtree(ck, ignore_errors=True)
@@ -314,6 +336,11 @@ def track_text(track: dict) -> str:
 async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """تشخیص آهنگ از ویس، فایل صوتی، ویدیو یا ویدیو‌مسیج."""
     msg = update.message
+    # پستی که از کانال موسیقی فوروارد شده باشد فقط ذخیره می‌شود (برای آهنگ‌های قدیمی)
+    if msg.audio and from_music_channel(getattr(msg.forward_origin, "chat", None)):
+        ok = await index_audio(ctx, msg.audio)
+        await msg.reply_text("✅ ذخیره شد." if ok else "❌ این فایل نام آهنگ یا خواننده ندارد.")
+        return
     if not await is_member(ctx.bot, update.effective_user.id):
         await msg.reply_text(JOIN_TEXT, reply_markup=join_kb())
         return
@@ -339,19 +366,12 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         title, artist = track.get("title", "?"), track.get("subtitle", "")
         text = track_text(track)
         await status.edit_text(text + "\n\n⏳ در حال دانلود آهنگ...")
-        song_tmp = None
         try:
-            song_tmp, song = await asyncio.to_thread(download_song, f"{artist} {title}")
-            if os.path.getsize(song) > MAX_SIZE:
-                raise RuntimeError("too big")
-            with open(song, "rb") as sf:
-                await msg.reply_audio(sf, title=title, performer=artist)
+            await send_song(msg, ctx, title, artist)
             await status.edit_text(text)
         except Exception:
+            traceback.print_exc()
             await status.edit_text(text + "\n\n❌ خود آهنگ پیدا نشد، فقط اسمش تشخیص داده شد.")
-        finally:
-            if song_tmp:
-                shutil.rmtree(song_tmp, ignore_errors=True)
     except Exception:
         await status.edit_text("❌ تشخیص انجام نشد. دوباره امتحان کن.")
     finally:
@@ -393,7 +413,7 @@ async def on_music(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     await q.answer("⏳ در حال پیدا کردن آهنگ...")
     status = await q.message.reply_text("🎧 در حال تشخیص آهنگ این محتوا...")
-    tmp = song_tmp = None
+    tmp = None
     text = None
     try:
         # ۱) صدای محتوا را می‌گیریم
@@ -418,11 +438,7 @@ async def on_music(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text = track_text(track)
         await status.edit_text(text + "\n\n⏳ در حال دانلود آهنگ کامل...")
         # ۳) خود آهنگ کامل را پیدا و ارسال می‌کنیم
-        song_tmp, song = await asyncio.to_thread(download_song, f"{artist} {title}")
-        if os.path.getsize(song) > MAX_SIZE:
-            raise RuntimeError("too big")
-        with open(song, "rb") as sf:
-            await q.message.reply_audio(sf, title=title, performer=artist)
+        await send_song(q.message, ctx, title, artist)
         await status.edit_text(text)
     except Exception:
         traceback.print_exc()
@@ -431,9 +447,8 @@ async def on_music(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             await status.edit_text("❌ پیدا کردن آهنگ انجام نشد.")
     finally:
-        for d in (tmp, song_tmp):
-            if d:
-                shutil.rmtree(d, ignore_errors=True)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def split_video(path: str):
@@ -561,6 +576,68 @@ def get_sem():
     return _sem
 
 
+def _clean(text: str) -> str:
+    """یکسان‌سازی نام‌ها تا تفاوت‌های کوچک مانع پیدا شدن آهنگ نشود."""
+    t = text.lower().replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    t = re.sub(r"\(.*?\)|\[.*?\]|@\w+", " ", t)  # توضیحات داخل پرانتز و آیدی کانال
+    return " ".join(re.sub(r"[^\w]+", " ", t).split())
+
+
+def song_key(title: str, artist: str) -> str:
+    # فقط خوانندهٔ اول ملاک است
+    first = re.split(r",|&|\bfeat\b|\bft\b|،", artist.lower())[0]
+    return f"song:{_clean(first)}|{_clean(title)}"
+
+
+def from_music_channel(chat) -> bool:
+    if not (MUSIC_CHANNEL and chat):
+        return False
+    return (str(chat.id) == MUSIC_CHANNEL
+            or (chat.username or "").lower() == MUSIC_CHANNEL.lstrip("@").lower())
+
+
+async def index_audio(ctx, audio) -> bool:
+    """آهنگ کانال را ذخیره می‌کند (فقط شناسهٔ فایل، بدون دانلود)."""
+    if not (audio and audio.title and audio.performer):
+        return False
+    await remember(ctx, song_key(audio.title, audio.performer), [[audio.file_id, "audio"]])
+    return True
+
+
+async def on_channel_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    post = update.channel_post
+    if from_music_channel(post.chat):
+        await index_audio(ctx, post.audio)
+
+
+async def send_song(message, ctx, title: str, artist: str):
+    """اگر آهنگ قبلاً ارسال شده، بدون دانلود با file_id می‌فرستد؛ وگرنه دانلود و ذخیره می‌کند."""
+    key = song_key(title, artist)
+    cache = ctx.bot_data.setdefault("cache", {})
+    items = cache.get(key) or await asyncio.to_thread(remote_get, key)
+    if items:
+        try:
+            await message.reply_audio(items[0][0], title=title, performer=artist)
+            cache[key] = items
+            return
+        except Exception:
+            traceback.print_exc()
+            cache.pop(key, None)
+    tmp = None
+    try:
+        tmp, song = await asyncio.to_thread(download_song, f"{artist} {title}")
+        if os.path.getsize(song) > MAX_SIZE:
+            raise RuntimeError("too big")
+        with open(song, "rb") as f:
+            msg = await message.reply_audio(f, title=title, performer=artist)
+        ref = file_ref(msg)
+        if ref:
+            await remember(ctx, key, [ref])
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def remember(ctx, key, items):
     """شناسهٔ فایل‌های ارسال‌شده را نگه می‌دارد تا دفعهٔ بعد فوری ارسال شود."""
     cache = ctx.bot_data.setdefault("cache", {})
@@ -589,6 +666,9 @@ async def send_cached(q, ctx, key, url: str) -> bool:
             cache[key] = items
     if not items:
         return False
+    if ctx.bot_data.get("cache", {}).get("adult:" + url) or await asyncio.to_thread(
+            remote_get, "adult:" + url):
+        ctx.bot_data.setdefault("adult", set()).add(url)
     adult = is_adult(ctx, url)
     sent = []
     try:
@@ -639,12 +719,13 @@ async def deliver_video(q, ctx, url: str, height: int = None):
                         reply_markup=music_kb(ctx, url) if i == len(parts) else None)
             sent.append(msg)
             refs.append(file_ref(msg))
-        if all(refs) and not adult:
+        if all(refs):
             await remember(ctx, key, refs)
         await q.delete_message()
-    except Exception:
+    except Exception as e:
         traceback.print_exc()  # خطا در Logs رندر ثبت می‌شود
-        await q.edit_message_text("❌ دانلود نشد (زمان تمام شد یا حجم زیاد بود). یه کیفیت پایین‌تر یا لینک دیگه امتحان کن.")
+        await q.edit_message_text(GEO_TEXT if is_geo_error(e) else
+                                  "❌ دانلود نشد (زمان تمام شد یا حجم زیاد بود). یه کیفیت پایین‌تر یا لینک دیگه امتحان کن.")
     finally:
         if adult:  # حتی اگر وسط ارسال خطا داد، بخش‌های ارسال‌شده حذف شوند
             schedule_delete(ctx, sent)
@@ -671,12 +752,13 @@ async def deliver_audio(q, ctx, url: str):
         if is_adult(ctx, url):
             schedule_delete(ctx, [msg])
         ref = file_ref(msg)
-        if ref and not is_adult(ctx, url):
+        if ref:
             await remember(ctx, key, [ref])
         await q.delete_message()
-    except Exception:
+    except Exception as e:
         traceback.print_exc()
-        await q.edit_message_text("❌ دانلود نشد. لینک یا پشتیبانی سایت رو چک کن.")
+        await q.edit_message_text(GEO_TEXT if is_geo_error(e) else
+                                  "❌ دانلود نشد. لینک یا پشتیبانی سایت رو چک کن.")
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -699,6 +781,7 @@ async def process(q, ctx, url: str, audio: bool):
     if info.get("age_limit", 0) >= 18:
         adults = ctx.bot_data.setdefault("adult", set())
         adults.add(url)
+        await remember(ctx, "adult:" + url, [["1", "adult"]])
     adult = is_adult(ctx, url)
     # راه سریع: لینک مستقیم کوچک را به تلگرام می‌دهیم تا خودش فایل را بگیرد
     if info["direct"]:
@@ -709,7 +792,7 @@ async def process(q, ctx, url: str, audio: bool):
             if adult:
                 schedule_delete(ctx, [msg])
             ref = file_ref(msg)
-            if ref and not adult:
+            if ref:
                 await remember(ctx, key, [ref])
             await q.delete_message()
             return
@@ -808,6 +891,7 @@ if __name__ == "__main__":
     threading.Thread(target=run_health, daemon=True).start()
     app = Application.builder().token(TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.AUDIO, on_channel_audio))
     app.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE
         & (filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE), on_media))
