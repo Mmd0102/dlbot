@@ -6,6 +6,7 @@ import yt_dlp
 import imageio_ffmpeg
 from shazamio import Shazam
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.request import HTTPXRequest
 from telegram.ext import (Application, CommandHandler, MessageHandler,
                           CallbackQueryHandler, filters, ContextTypes)
 
@@ -132,6 +133,35 @@ def _tikwm_try(url: str, folder: str, proxy):
     os.replace(part, os.path.join(folder, "tiktok.mp4"))
 
 
+# نگهبان: اگر دریافت پیام از تلگرام متوقف شود، ربات خودش ری‌استارت می‌شود
+WATCHDOG_LIMIT = 180  # ثانیه بدون دریافت موفق
+_last_poll = time.monotonic()
+
+
+class WatchedRequest(HTTPXRequest):
+    """زمان آخرین getUpdates موفق را ثبت می‌کند."""
+
+    async def do_request(self, *args, **kwargs):
+        global _last_poll
+        code, payload = await super().do_request(*args, **kwargs)
+        if code == 200:
+            _last_poll = time.monotonic()
+        return code, payload
+
+
+def poll_is_stuck() -> bool:
+    return time.monotonic() - _last_poll > WATCHDOG_LIMIT
+
+
+def watchdog():
+    # در یک رشتهٔ جدا اجرا می‌شود تا حتی اگر خود ربات قفل شد کار کند
+    while True:
+        time.sleep(30)
+        if poll_is_stuck():
+            print("WATCHDOG: polling stopped, restarting", flush=True)
+            os._exit(1)  # رندر سرویس را دوباره اجرا می‌کند
+
+
 def add_cookies(opts: dict):
     """کوکی یوتیوب (اختیاری): از متغیر YT_COOKIES یا فایل Secret.
     فایل کوکی در یک پوشهٔ جدا ساخته می‌شود (نه کنار فایل‌های دانلودی)،
@@ -224,6 +254,7 @@ def download(url: str, audio: bool, height: int = None):
         "outtmpl": f"{tmp}/%(title).60s.%(ext)s",
         "noplaylist": True,
         "quiet": True,
+        "noprogress": True,  # خط‌های درصد دانلود لاگ را پر نکنند
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
         "merge_output_format": "mp4",
         "socket_timeout": 30,
@@ -347,6 +378,7 @@ def download_song(query: str):
         "outtmpl": f"{tmp}/%(title).60s.%(ext)s",
         "noplaylist": True,
         "quiet": True,
+        "noprogress": True,  # خط‌های درصد دانلود لاگ را پر نکنند
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
         "format": "bestaudio/best",
         "postprocessors": [{"key": "FFmpegExtractAudio",
@@ -768,7 +800,9 @@ async def deliver_video(q, ctx, url: str, height: int = None):
     tmp = None
     try:
         async with get_sem():
+            print("STEP 1: download start", flush=True)
             tmp, path = await asyncio.to_thread(download, url, False, height)
+            print(f"STEP 2: downloaded {os.path.getsize(path) // (1024 * 1024)} MB", flush=True)
             parts = await asyncio.to_thread(split_video, path)
         refs = []
         for i, p in enumerate(parts, 1):
@@ -784,6 +818,7 @@ async def deliver_video(q, ctx, url: str, height: int = None):
                         f, supports_streaming=True, caption=cap,
                         reply_markup=music_kb(ctx, url) if i == len(parts) else None)
             sent.append(msg)
+            print("STEP 3: uploaded to Telegram", flush=True)
             refs.append(file_ref(msg))
         if all(refs):
             await remember(ctx, key, refs)
@@ -955,7 +990,7 @@ def run_health():
 
 if __name__ == "__main__":
     threading.Thread(target=run_health, daemon=True).start()
-    app = Application.builder().token(TOKEN).concurrent_updates(True).build()
+    app = Application.builder().token(TOKEN).concurrent_updates(True).get_updates_request(WatchedRequest()).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.AUDIO, on_channel_audio))
     app.add_handler(MessageHandler(
@@ -965,4 +1000,5 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(on_music, pattern=r"^m:"))
     app.add_handler(CallbackQueryHandler(on_quality, pattern=r"^q:"))
     app.add_handler(CallbackQueryHandler(on_choice, pattern=r"^(v|a|check)$"))
+    threading.Thread(target=watchdog, daemon=True).start()
     app.run_polling()
